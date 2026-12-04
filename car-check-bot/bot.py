@@ -746,8 +746,48 @@ def parse_dealer_text(text: str):
     }
     return data if data["price_krw"] else None
 
+# ── Расчёт переоформления (차량 대금 / 명의비 / 이전등록비) ──────────────────────
+def parse_transfer_text(text: str):
+    """Шаблон: 차량 대금 ..., 명의비 ..., 이전등록비 2.5%. Без нейросети. None, если это не шаблон."""
+    t = text.replace("，", ",")
+    if not (re.search(r"차량\s*대금", t) and re.search(r"이전\s*등록비", t)):
+        return None
+    def amount(label):
+        m = re.search(label + r"[^\d\n]*([\d][\d,]*)", t)
+        return int(m.group(1).replace(",", "")) if m else 0
+    price = amount(r"차량\s*대금")
+    nameFee = amount(r"명의비")
+    m = re.search(r"이전\s*등록비[^\d\n]*([\d][\d,]*(?:\.\d+)?)\s*(%?)", t)
+    if not price or not m:
+        return None
+    num = float(m.group(1).replace(",", ""))
+    is_pct = bool(m.group(2))
+    return {"price": price, "name_fee": nameFee, "reg_value": num, "reg_is_pct": is_pct}
+
+def format_transfer(d: dict) -> str:
+    """차량 대금 + 명의비 + 이전등록비 (процент считается от цены автомобиля)."""
+    price, name_fee = d["price"], d["name_fee"]
+    if d["reg_is_pct"]:
+        reg = round(price * d["reg_value"] / 100)
+        pct = f"{d['reg_value']:g}%"
+        reg_label = f"이전등록비 {pct}"
+    else:
+        reg = int(d["reg_value"])
+        reg_label = "이전등록비"
+    total = price + name_fee + reg
+    return "\n".join([
+        f"차량 대금: {price:,}",
+        f"명의비: {name_fee:,}",
+        f"{reg_label}: {reg:,}", "",
+        f"총 금액: {total:,}",
+    ])
+
 async def process_assistant(update: Update, text: str):
     try:
+        transfer = parse_transfer_text(text)
+        if transfer:
+            await update.message.reply_text(format_transfer(transfer))
+            return
         dealer = parse_dealer_text(text)
         if dealer:
             await update.message.reply_text(format_dealer(dealer))
@@ -768,7 +808,11 @@ async def process_assistant(update: Update, text: str):
             await update.message.reply_text(format_full_calc(data), parse_mode="Markdown")
 
         elif intent == "dealer":
-            await update.message.reply_text(format_dealer(data))
+            # нейросеть иногда принимает за «дилера» любые цифры — считаем только если в тексте есть слова расчёта
+            if re.search(r"торг|залог|медоби|дилер|остаток", text, re.I):
+                await update.message.reply_text(format_dealer(data))
+            else:
+                await update.message.reply_text("🤔 Не понял формат расчёта. Пришли по шаблону «💵 Расчёт с дилером» или «차량 대금 / 명의비 / 이전등록비».")
 
         elif intent == "calendar":
             try:
